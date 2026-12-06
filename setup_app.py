@@ -14,7 +14,7 @@ def write_file(path, content):
         f.write(content.strip() + "\n")
 
 # ==============================================================================
-# 1. Android Project Files
+# 1. Android Project Files & Vector App Icon
 # ==============================================================================
 write_file("settings.gradle", """
 pluginManagement {
@@ -62,8 +62,8 @@ android {
         applicationId "com.example.myanmarasr"
         minSdk 24
         targetSdk 34
-        versionCode 4
-        versionName "3.0"
+        versionCode 5
+        versionName "4.0"
     }
 
     buildTypes {
@@ -92,6 +92,33 @@ dependencies {
 }
 """)
 
+write_file("app/src/main/res/drawable/ic_app_icon.xml", """
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M24,8 L84,8 C92.8,8 100,15.2 100,24 L100,84 C100,92.8 92.8,100 84,100 L24,100 C15.2,100 8,92.8 8,84 L8,24 C8,15.2 15.2,8 24,8 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,28 C48.5,28 44,32.5 44,38 L44,54 C44,59.5 48.5,64 54,64 C59.5,64 64,59.5 64,54 L64,38 C64,32.5 59.5,28 54,28 Z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M36,54 C36,64 44,72 54,72 C64,72 72,64 72,54" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M54,72 L54,82 M44,82 L64,82" />
+</vector>
+""")
+
 write_file("app/src/main/AndroidManifest.xml", """
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -101,13 +128,16 @@ write_file("app/src/main/AndroidManifest.xml", """
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
 
     <application
         android:allowBackup="true"
         android:largeHeap="true"
+        android:icon="@drawable/ic_app_icon"
+        android:roundIcon="@drawable/ic_app_icon"
         android:label="Myanmar ASR"
         android:supportsRtl="true"
-        android:theme="@style/Theme.MaterialComponents.Light.DarkActionBar">
+        android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
         <activity
             android:name=".MainActivity"
             android:exported="true">
@@ -125,9 +155,9 @@ write_file("app/src/main/AndroidManifest.xml", """
 """)
 
 # ==============================================================================
-# 2. SpeakerTracker.kt (Mean-Centered Spectral + Semitone Pitch Clustering)
+# 2. SpeakerTracker.kt
 # ==============================================================================
-write_file("app/src/main/java/com/example/myanmarasr/SpeakerTracker.kt", r"""
+write_file("app/src/main/java/com/example/myanmarasr/SpeakerTracker.kt", r'''
 package com.example.myanmarasr
 
 import kotlin.math.*
@@ -226,7 +256,6 @@ class SpeakerTracker {
                     centSum += weightedFreq / powerSum
                 }
 
-                // Autocorrelation pitch (75Hz - 360Hz -> lag 44..213)
                 var bestLag = -1
                 var bestCorr = 0f
                 for (lag in 44..213 step 2) {
@@ -254,7 +283,7 @@ class SpeakerTracker {
             bands[b] = bands[b] / frameCount.toFloat()
             meanBand += bands[b]
         }
-        meanBand /= bands.size
+        meanBand /= bands.size.toFloat()
         for (b in bands.indices) {
             bands[b] -= meanBand
         }
@@ -267,7 +296,7 @@ class SpeakerTracker {
             150f
         }
         val pitchSemi = (12.0 * ln(medianPitch / 150.0) / ln(2.0)).toFloat()
-        val centroidNorm = (centSum / frameCount) / 2000f
+        val centroidNorm = (centSum / frameCount.toFloat()) / 2000f
 
         return VoiceProfile(bands, pitchSemi, centroidNorm)
     }
@@ -281,12 +310,12 @@ class SpeakerTracker {
         }
     }
 }
-""")
+''')
 
 # ==============================================================================
-# 3. HistoryStore.kt (Local Offline History + Search)
+# 3. HistoryStore.kt
 # ==============================================================================
-write_file("app/src/main/java/com/example/myanmarasr/HistoryStore.kt", r"""
+write_file("app/src/main/java/com/example/myanmarasr/HistoryStore.kt", r'''
 package com.example.myanmarasr
 
 import android.content.Context
@@ -372,12 +401,12 @@ object HistoryStore {
         File(context.filesDir, FILE_NAME).writeText(arr.toString(), Charsets.UTF_8)
     }
 }
-""")
+''')
 
 # ==============================================================================
-# 4. TranscriptionService.kt (Background ForegroundService + Progress % + Cancel)
+# 4. TranscriptionService.kt (Supports Audio & Video .mp4 via MediaExtractor)
 # ==============================================================================
-write_file("app/src/main/java/com/example/myanmarasr/TranscriptionService.kt", r"""
+write_file("app/src/main/java/com/example/myanmarasr/TranscriptionService.kt", r'''
 package com.example.myanmarasr
 
 import ai.onnxruntime.OnnxTensor
@@ -415,6 +444,7 @@ object TranscriptionState {
     @Volatile var progress: Int = 0
     @Volatile var status: String = "Model ကို ပြင်ဆင်နေပါသည်..."
     @Volatile var rawTranscript: String = ""
+    @Volatile var aiResultText: String = ""
     @Volatile var currentTitle: String = "Recording"
     @Volatile var currentAudioUri: String = ""
     @Volatile var currentRecordId: Long = 0L
@@ -514,10 +544,11 @@ class TranscriptionService : Service() {
         TranscriptionState.isRunning = true
         TranscriptionState.progress = 0
         TranscriptionState.rawTranscript = ""
+        TranscriptionState.aiResultText = ""
         TranscriptionState.currentTitle = title
         TranscriptionState.currentAudioUri = uriStr
         TranscriptionState.currentRecordId = System.currentTimeMillis()
-        TranscriptionState.status = "အသံဖိုင်ကို စတင်ဖတ်နေပါသည်..."
+        TranscriptionState.status = "အသံ/ဗီဒီယိုဖိုင်ကို စတင်ဖတ်နေပါသည်..."
         TranscriptionState.notifyUI(false)
 
         currentJob = serviceScope.launch {
@@ -602,7 +633,7 @@ class TranscriptionService : Service() {
         }
         if (audioTrackIndex == -1 || format == null) {
             extractor.release()
-            throw IllegalArgumentException("Audio track မတွေ့ပါ")
+            throw IllegalArgumentException("ဤဖိုင်တွင် Audio track မတွေ့ပါ")
         }
 
         val totalDurationSec = if (format.containsKey(MediaFormat.KEY_DURATION)) {
@@ -919,10 +950,10 @@ class TranscriptionService : Service() {
         serviceScope.cancel()
     }
 }
-""")
+''')
 
 # ==============================================================================
-# 5. MainActivity.kt (Full v3.0 UI)
+# 5. MainActivity.kt (v4.0: Modern UI + Dark Mode + Video .mp4 + Ask AI)
 # ==============================================================================
 write_file("app/src/main/java/com/example/myanmarasr/MainActivity.kt", r'''
 package com.example.myanmarasr
@@ -934,6 +965,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -947,6 +982,7 @@ import android.view.View
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
@@ -962,20 +998,22 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
-    private lateinit var cancelBtn: Button
-    private lateinit var pickBtn: Button
-    private lateinit var aiBtn: Button
-    private lateinit var historyBtn: Button
-    private lateinit var moreBtn: Button
-    private lateinit var rawTabBtn: Button
-    private lateinit var aiTabBtn: Button
-    private lateinit var playerRow: LinearLayout
-    private lateinit var playPauseBtn: Button
-    private lateinit var jumpBtn: Button
+    private lateinit var cancelBtn: TextView
+    private lateinit var pickBtn: TextView
+    private lateinit var askAiBtn: TextView
+    private lateinit var aiBtn: TextView
+    private lateinit var historyBtn: TextView
+    private lateinit var moreBtn: TextView
+    private lateinit var themeBtn: TextView
+    private lateinit var rawTabBtn: TextView
+    private lateinit var aiTabBtn: TextView
+    private lateinit var playerCard: LinearLayout
+    private lateinit var playPauseBtn: TextView
+    private lateinit var jumpBtn: TextView
     private lateinit var playerTimeText: TextView
     private lateinit var resultEdit: EditText
-    private lateinit var copyBtn: Button
-    private lateinit var exportBtn: Button
+    private lateinit var copyBtn: TextView
+    private lateinit var exportBtn: TextView
     private lateinit var vadCheck: CheckBox
     private lateinit var speakerCheck: CheckBox
     private lateinit var spaceCheck: CheckBox
@@ -994,7 +1032,19 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val prefsName = "myanmar_asr_prefs"
 
-    private val pickAudioLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+    // Palette colors (updated per Light/Dark mode)
+    private var colBg = 0
+    private var colCard = 0
+    private var colBorder = 0
+    private var colPrimary = 0
+    private var colSecondary = 0
+    private var colAccent = 0
+    private var colText = 0
+    private var colSubText = 0
+    private var colDanger = 0
+
+    // Supports both Audio & Video (.mp4, .mkv, .mov, etc.)
+    private val pickMediaLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             try {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -1011,8 +1061,87 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) writeTextToUri(uri, pendingExportContent)
     }
 
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun isDarkMode(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun applySavedTheme() {
+        val mode = getSharedPreferences(prefsName, Context.MODE_PRIVATE).getInt("theme_mode", 0)
+        val desired = when (mode) {
+            1 -> AppCompatDelegate.MODE_NIGHT_NO
+            2 -> AppCompatDelegate.MODE_NIGHT_YES
+            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+        if (AppCompatDelegate.getDefaultNightMode() != desired) {
+            AppCompatDelegate.setDefaultNightMode(desired)
+        }
+    }
+
+    private fun initPalette() {
+        if (isDarkMode()) {
+            colBg = Color.parseColor("#0F172A")
+            colCard = Color.parseColor("#1E293B")
+            colBorder = Color.parseColor("#334155")
+            colPrimary = Color.parseColor("#3B82F6")
+            colSecondary = Color.parseColor("#283548")
+            colAccent = Color.parseColor("#6366F1")
+            colText = Color.parseColor("#F1F5F9")
+            colSubText = Color.parseColor("#94A3B8")
+            colDanger = Color.parseColor("#EF4444")
+        } else {
+            colBg = Color.parseColor("#F1F5F9")
+            colCard = Color.parseColor("#FFFFFF")
+            colBorder = Color.parseColor("#CBD5E1")
+            colPrimary = Color.parseColor("#2563EB")
+            colSecondary = Color.parseColor("#E2E8F0")
+            colAccent = Color.parseColor("#4F46E5")
+            colText = Color.parseColor("#0F172A")
+            colSubText = Color.parseColor("#475569")
+            colDanger = Color.parseColor("#DC2626")
+        }
+    }
+
+    private fun roundedBg(fill: Int, radiusDp: Int = 12, stroke: Int? = null): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fill)
+            if (stroke != null) setStroke(dp(1), stroke)
+        }
+    }
+
+    private fun makePillBtn(
+        label: String,
+        bgColor: Int,
+        textColor: Int,
+        textSizeSp: Float = 12f,
+        onClick: () -> Unit
+    ): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = textSizeSp
+            setTextColor(textColor)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = roundedBg(bgColor, 10)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        applySavedTheme()
         super.onCreate(savedInstanceState)
+        initPalette()
+
+        window.statusBarColor = colBg
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (isDarkMode()) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -1024,102 +1153,180 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 28, 32, 28)
+            setBackgroundColor(colBg)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+
+        // Header Row: App Title + Dark/Light Toggle
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         val title = TextView(this).apply {
-            text = "Myanmar ASR v3.0 (Offline + AI)"
-            textSize = 18f
-            setPadding(0, 0, 0, 6)
+            text = "Myanmar ASR v4.0"
+            textSize = 19f
+            setTextColor(colText)
+            setTypeface(null, Typeface.BOLD)
+        }
+
+        val subtitle = TextView(this).apply {
+            text = "Offline Audio / Video (.mp4) + Ask AI"
+            textSize = 11f
+            setTextColor(colSubText)
+        }
+
+        titleCol.addView(title)
+        titleCol.addView(subtitle)
+
+        themeBtn = makePillBtn(
+            if (isDarkMode()) "Light" else "Dark",
+            colSecondary,
+            colText,
+            11f
+        ) { toggleDarkMode() }
+
+        headerRow.addView(titleCol)
+        headerRow.addView(themeBtn)
+
+        // Status Card (Status + Progress + Cancel)
+        val statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(colCard, 12, colBorder)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
         }
 
         statusText = TextView(this).apply {
             text = TranscriptionState.status
-            textSize = 13f
-            setPadding(0, 0, 0, 6)
+            textSize = 12.5f
+            setTextColor(colSubText)
         }
 
         val progRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
         }
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        cancelBtn = Button(this).apply {
-            text = "Cancel"
-            textSize = 11f
-            visibility = View.GONE
-            setOnClickListener {
-                val i = Intent(this@MainActivity, TranscriptionService::class.java).apply {
-                    action = TranscriptionService.ACTION_CANCEL
-                }
-                startService(i)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
             }
         }
+
+        cancelBtn = makePillBtn("Cancel", colDanger, Color.WHITE, 11f) {
+            val i = Intent(this@MainActivity, TranscriptionService::class.java).apply {
+                action = TranscriptionService.ACTION_CANCEL
+            }
+            startService(i)
+        }.apply { visibility = View.GONE }
+
         progRow.addView(progressBar)
         progRow.addView(cancelBtn)
+        statusCard.addView(statusText)
+        statusCard.addView(progRow)
 
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        // Action Row 1: Pick Audio/Video + Ask AI + AI Minutes
+        val btnRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
 
-        pickBtn = Button(this).apply {
-            text = "ဖိုင်ရွေး"
-            textSize = 12f
+        pickBtn = makePillBtn("Audio / Video", colPrimary, Color.WHITE, 12f) {
+            pickMediaLauncher.launch(arrayOf("audio/*", "video/*"))
+        }.apply {
             isEnabled = false
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { pickAudioLauncher.launch(arrayOf("audio/*")) }
+            alpha = 0.5f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+                marginEnd = dp(6)
+            }
         }
 
-        aiBtn = Button(this).apply {
-            text = "AI/Minutes"
-            textSize = 12f
+        askAiBtn = makePillBtn("Ask AI", colAccent, Color.WHITE, 12f) {
+            showAskAiDialog()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+                marginEnd = dp(6)
+            }
+        }
+
+        aiBtn = makePillBtn("AI Minutes", colAccent, Color.WHITE, 12f) {
+            showAiMenu()
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
-            setOnClickListener { showAiMenu() }
         }
 
-        historyBtn = Button(this).apply {
-            text = "History"
-            textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f)
-            setOnClickListener { showHistoryDialog() }
+        btnRow1.addView(pickBtn)
+        btnRow1.addView(askAiBtn)
+        btnRow1.addView(aiBtn)
+
+        // Action Row 2: History + Tools + Options
+        val btnRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
         }
 
-        moreBtn = Button(this).apply {
-            text = "Tools"
-            textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f)
-            setOnClickListener { showToolsMenu() }
+        historyBtn = makePillBtn("History", colSecondary, colText, 11.5f) {
+            showHistoryDialog()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
         }
 
-        btnRow.addView(pickBtn)
-        btnRow.addView(aiBtn)
-        btnRow.addView(historyBtn)
-        btnRow.addView(moreBtn)
+        moreBtn = makePillBtn("Tools", colSecondary, colText, 11.5f) {
+            showToolsMenu()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
 
+        btnRow2.addView(historyBtn)
+        btnRow2.addView(moreBtn)
+
+        // Options Row (VAD, Speaker, Space)
         val optRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 4, 0, 4)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), dp(4))
         }
 
         vadCheck = CheckBox(this).apply {
             text = "VAD"
+            textSize = 12f
+            setTextColor(colText)
             isChecked = true
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         speakerCheck = CheckBox(this).apply {
             text = "Speaker ခွဲ"
+            textSize = 12f
+            setTextColor(colText)
             isChecked = true
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f)
         }
 
         spaceCheck = CheckBox(this).apply {
             text = "Space"
+            textSize = 12f
+            setTextColor(colText)
             isChecked = false
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -1128,109 +1335,175 @@ class MainActivity : AppCompatActivity() {
         optRow.addView(speakerCheck)
         optRow.addView(spaceCheck)
 
-        playerRow = LinearLayout(this).apply {
+        // Mini Audio Player Card
+        playerCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(colCard, 10, colBorder)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
         }
 
-        playPauseBtn = Button(this).apply {
-            text = "Play"
-            textSize = 11f
-            setOnClickListener { togglePlayPause() }
+        playPauseBtn = makePillBtn("Play", colPrimary, Color.WHITE, 11f) {
+            togglePlayPause()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
         }
 
-        jumpBtn = Button(this).apply {
-            text = "Jump [00:00]"
-            textSize = 11f
-            setOnClickListener { showTimestampJumpDialog() }
+        jumpBtn = makePillBtn("Jump [00:00]", colSecondary, colText, 11f) {
+            showTimestampJumpDialog()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
         }
 
         playerTimeText = TextView(this).apply {
             text = "00:00 / 00:00"
             textSize = 12f
-            setPadding(12, 0, 0, 0)
+            setTextColor(colSubText)
         }
 
-        playerRow.addView(playPauseBtn)
-        playerRow.addView(jumpBtn)
-        playerRow.addView(playerTimeText)
+        playerCard.addView(playPauseBtn)
+        playerCard.addView(jumpBtn)
+        playerCard.addView(playerTimeText)
 
-        val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-
-        rawTabBtn = Button(this).apply {
-            text = "မူရင်းစာသား (Offline)"
-            textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { switchTab(false) }
+        // Tab Row (Raw vs AI)
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
         }
 
-        aiTabBtn = Button(this).apply {
-            text = "AI ရလဒ်"
-            textSize = 12f
+        rawTabBtn = makePillBtn("မူရင်းစာသား (Offline)", colPrimary, Color.WHITE, 11.5f) {
+            switchTab(false)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+
+        aiTabBtn = makePillBtn("AI ရလဒ်", colSecondary, colText, 11.5f) {
+            switchTab(true)
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { switchTab(true) }
         }
 
         tabRow.addView(rawTabBtn)
         tabRow.addView(aiTabBtn)
 
+        // Main Transcript Editor Card
+        val savedFont = getSavedFontSize()
         resultEdit = EditText(this).apply {
-            hint = "ပြောင်းလဲပြီးသား မြန်မာစာ ဤနေရာတွင် ပေါ်လာပါမည်..."
+            hint = "Audio သို့မဟုတ် Video (.mp4) ဖိုင်ရွေးလိုက်ပါက ပြောင်းလဲပြီးသား မြန်မာစာ ဤနေရာတွင် ပေါ်လာပါမည်..."
+            setHintTextColor(colSubText)
+            setTextColor(colText)
+            background = roundedBg(colCard, 12, colBorder)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             gravity = Gravity.TOP or Gravity.START
             minLines = 8
-            textSize = 15f
+            textSize = savedFont
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            ).apply {
-                setMargins(0, 6, 0, 8)
-            }
+            ).apply { bottomMargin = dp(8) }
         }
 
+        // Bottom Row: Copy + Export/Share
         val bottomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
-        copyBtn = Button(this).apply {
-            text = "Copy ကူးမည်"
-            textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Myanmar Text", resultEdit.text.toString()))
-                Toast.makeText(this@MainActivity, "Copy ကူးပြီးပါပြီ", Toast.LENGTH_SHORT).show()
+        copyBtn = makePillBtn("Copy ကူးမည်", colSecondary, colText, 12f) {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Myanmar Text", resultEdit.text.toString()))
+            Toast.makeText(this@MainActivity, "Copy ကူးပြီးပါပြီ", Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
             }
         }
 
-        exportBtn = Button(this).apply {
-            text = "Export / Share"
-            textSize = 12f
+        exportBtn = makePillBtn("Export / Share", colPrimary, Color.WHITE, 12f) {
+            showExportMenu()
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { showExportMenu() }
         }
 
         bottomRow.addView(copyBtn)
         bottomRow.addView(exportBtn)
 
-        root.addView(title)
-        root.addView(statusText)
-        root.addView(progRow)
-        root.addView(btnRow)
+        root.addView(headerRow)
+        root.addView(statusCard)
+        root.addView(btnRow1)
+        root.addView(btnRow2)
         root.addView(optRow)
-        root.addView(playerRow)
+        root.addView(playerCard)
         root.addView(tabRow)
         root.addView(resultEdit)
         root.addView(bottomRow)
         setContentView(root)
+
+        // Restore in-memory state (e.g., after Dark Mode switch)
+        rawTranscript = TranscriptionState.rawTranscript
+        aiResultText = TranscriptionState.aiResultText
+        currentRecordId = TranscriptionState.currentRecordId
+        currentTitle = TranscriptionState.currentTitle
+        if (TranscriptionState.currentAudioUri.isNotEmpty()) {
+            setupAudioPlayer(Uri.parse(TranscriptionState.currentAudioUri))
+        }
+        resultEdit.setText(if (showingAiTab) aiResultText else rawTranscript)
 
         updateTabStyles()
         bindTranscriptionState()
         loadModelIfNeeded()
     }
 
+    private fun toggleDarkMode() {
+        // Save unsaved text to state before Activity recreates
+        if (showingAiTab) {
+            aiResultText = resultEdit.text.toString()
+            TranscriptionState.aiResultText = aiResultText
+        } else {
+            rawTranscript = resultEdit.text.toString()
+            TranscriptionState.rawTranscript = rawTranscript
+        }
+        val nextMode = if (isDarkMode()) 1 else 2
+        getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().putInt("theme_mode", nextMode).apply()
+        AppCompatDelegate.setDefaultNightMode(
+            if (nextMode == 1) AppCompatDelegate.MODE_NIGHT_NO else AppCompatDelegate.MODE_NIGHT_YES
+        )
+    }
+
+    private fun getSavedFontSize(): Float =
+        getSharedPreferences(prefsName, Context.MODE_PRIVATE).getFloat("font_size", 15f)
+
+    private fun showFontSizeDialog() {
+        val sizes = arrayOf("သေး (13sp)", "ပုံမှန် (15sp)", "ကြီး (18sp)", "အကြီးဆုံး (21sp)")
+        val vals = floatArrayOf(13f, 15f, 18f, 21f)
+        AlertDialog.Builder(this)
+            .setTitle("စာလုံးအရွယ်အစား ရွေးပါ")
+            .setItems(sizes) { _, which ->
+                val sz = vals[which]
+                getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().putFloat("font_size", sz).apply()
+                resultEdit.textSize = sz
+            }
+            .show()
+    }
+
+    private fun setPickEnabled(enabled: Boolean) {
+        pickBtn.isEnabled = enabled
+        pickBtn.alpha = if (enabled) 1.0f else 0.45f
+    }
+
     private fun loadModelIfNeeded() {
         if (TranscriptionState.modelReady) {
-            pickBtn.isEnabled = !TranscriptionState.isRunning
+            setPickEnabled(!TranscriptionState.isRunning)
             if (!TranscriptionState.isRunning && TranscriptionState.rawTranscript.isEmpty()) {
-                statusText.text = "အသင့်ဖြစ်ပါပြီ (Offline သုံးနိုင်ပါသည်)"
+                statusText.text = "အသင့်ဖြစ်ပါပြီ (Audio / Video ဖိုင် ရွေးနိုင်ပါသည်)"
             }
             return
         }
@@ -1239,8 +1512,8 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     TranscriptionState.ensureModelLoaded(applicationContext)
                 }
-                statusText.text = "အသင့်ဖြစ်ပါပြီ (Offline သုံးနိုင်ပါသည်)"
-                pickBtn.isEnabled = true
+                statusText.text = "အသင့်ဖြစ်ပါပြီ (Audio / Video ဖိုင် ရွေးနိုင်ပါသည်)"
+                setPickEnabled(true)
             } catch (t: Throwable) {
                 statusText.text = "Model ဖွင့်မရပါ: ${t.message}"
             }
@@ -1254,8 +1527,9 @@ class MainActivity : AppCompatActivity() {
             val running = TranscriptionState.isRunning
             progressBar.visibility = if (running) View.VISIBLE else View.GONE
             cancelBtn.visibility = if (running) View.VISIBLE else View.GONE
-            pickBtn.isEnabled = !running && TranscriptionState.modelReady
+            setPickEnabled(!running && TranscriptionState.modelReady)
             aiBtn.isEnabled = !running
+            askAiBtn.isEnabled = !running
 
             if (TranscriptionState.rawTranscript.isNotEmpty()) {
                 rawTranscript = TranscriptionState.rawTranscript
@@ -1281,6 +1555,8 @@ class MainActivity : AppCompatActivity() {
         currentAudioUri = uri
         rawTranscript = ""
         aiResultText = ""
+        TranscriptionState.rawTranscript = ""
+        TranscriptionState.aiResultText = ""
         showingAiTab = false
         updateTabStyles()
         resultEdit.setText("")
@@ -1306,24 +1582,31 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } catch (_: Throwable) {}
-        return "Recording_${HistoryStore.nowFormatted()}"
+        return "Media_${HistoryStore.nowFormatted()}"
     }
 
     private fun switchTab(showAi: Boolean) {
-        if (showingAiTab) aiResultText = resultEdit.text.toString()
-        else rawTranscript = resultEdit.text.toString()
+        if (showingAiTab) {
+            aiResultText = resultEdit.text.toString()
+            TranscriptionState.aiResultText = aiResultText
+        } else {
+            rawTranscript = resultEdit.text.toString()
+            TranscriptionState.rawTranscript = rawTranscript
+        }
         showingAiTab = showAi
         resultEdit.setText(if (showingAiTab) aiResultText else rawTranscript)
         updateTabStyles()
     }
 
     private fun updateTabStyles() {
-        rawTabBtn.alpha = if (!showingAiTab) 1.0f else 0.55f
-        aiTabBtn.alpha = if (showingAiTab) 1.0f else 0.55f
+        rawTabBtn.background = roundedBg(if (!showingAiTab) colPrimary else colSecondary, 10)
+        rawTabBtn.setTextColor(if (!showingAiTab) Color.WHITE else colText)
+        aiTabBtn.background = roundedBg(if (showingAiTab) colPrimary else colSecondary, 10)
+        aiTabBtn.setTextColor(if (showingAiTab) Color.WHITE else colText)
     }
 
     // =========================================================================
-    // Mini Audio Player + Timestamp Jump
+    // Mini Audio/Video Player + Timestamp Jump
     // =========================================================================
     private fun setupAudioPlayer(uri: Uri) {
         releasePlayer()
@@ -1336,11 +1619,11 @@ class MainActivity : AppCompatActivity() {
                 playPauseBtn.text = "Play"
             }
             mediaPlayer = mp
-            playerRow.visibility = View.VISIBLE
+            playerCard.visibility = View.VISIBLE
             playPauseBtn.text = "Play"
             updatePlayerTime()
         } catch (_: Throwable) {
-            playerRow.visibility = View.GONE
+            playerCard.visibility = View.GONE
         }
     }
 
@@ -1410,21 +1693,137 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // Tools Menu: Speaker Rename, API Key & Model, Save History
+    // Ask AI (Interactive Q&A on Current Transcript)
+    // =========================================================================
+    private fun showAskAiDialog() {
+        val currentRaw = if (!showingAiTab) resultEdit.text.toString().trim() else rawTranscript.trim()
+        if (currentRaw.isEmpty()) {
+            Toast.makeText(this, "အရင်ဆုံး Audio/Video ကို စာပြောင်းပေးပါ", Toast.LENGTH_SHORT).show()
+            return
+        }
+        rawTranscript = currentRaw
+        TranscriptionState.rawTranscript = currentRaw
+
+        val apiKey = getSavedApiKey()
+        if (apiKey.isEmpty()) {
+            Toast.makeText(this, "Gemini API Key အရင်ထည့်ပေးပါ", Toast.LENGTH_SHORT).show()
+            showApiKeyDialog()
+            return
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+
+        val qaScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(240)
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        val qaOutput = TextView(this).apply {
+            text = "စာသားထဲမှ သိချင်သည်များကို အောက်တွင် ရိုက်မေးနိုင်ပါသည် (ဥပမာ - Deadline ဘယ်နေ့လဲ?၊ အဓိကအချက် ၃ ချက်ပြောပါ)။"
+            textSize = 14f
+            setTextColor(colText)
+            setTextIsSelectable(true)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        qaScroll.addView(qaOutput)
+
+        val qInput = EditText(this).apply {
+            hint = "မေးခွန်း ရိုက်ထည့်ပါ..."
+            minLines = 2
+            maxLines = 4
+        }
+
+        val askRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+
+        val sendBtn = makePillBtn("မေးမည်", colPrimary, Color.WHITE, 12f) {}.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+
+        val copyAnsBtn = makePillBtn("Copy", colSecondary, colText, 12f) {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Ask AI Answer", qaOutput.text.toString()))
+            Toast.makeText(this, "Copy ကူးပြီးပါပြီ", Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.6f)
+        }
+
+        val chatLog = StringBuilder()
+
+        sendBtn.setOnClickListener {
+            val q = qInput.text.toString().trim()
+            if (q.isEmpty()) return@setOnClickListener
+            sendBtn.isEnabled = false
+            sendBtn.alpha = 0.5f
+            qInput.setText("")
+
+            if (chatLog.isNotEmpty()) chatLog.append("\n\n")
+            chatLog.append("Q: $q\nA: ရှာဖွေဖြေဆိုနေပါသည်...")
+            qaOutput.text = chatLog.toString()
+            qaScroll.post { qaScroll.fullScroll(View.FOCUS_DOWN) }
+
+            val prompt = "အောက်ပါ Recording စာသား (Transcript) ကို အခြေခံပြီး အသုံးပြုသူ၏ မေးခွန်းကို မြန်မာဘာသာဖြင့် တိကျရှင်းလင်းစွာ ဖြေဆိုပေးပါ။ စာသားထဲတွင် မပါဝင်ပါက မပါဝင်ကြောင်း ရိုးသားစွာ ပြောပြပါ။\n\n[Transcript]\n$rawTranscript\n\n[Question]\n$q"
+
+            scope.launch {
+                try {
+                    val ans = withContext(Dispatchers.IO) {
+                        callGeminiApi(apiKey, getSavedModel(), prompt)
+                    }
+                    val idx = chatLog.lastIndexOf("A: ရှာဖွေဖြေဆိုနေပါသည်...")
+                    if (idx >= 0) chatLog.replace(idx, chatLog.length, "A: $ans")
+                    qaOutput.text = chatLog.toString()
+                } catch (t: Throwable) {
+                    val idx = chatLog.lastIndexOf("A: ရှာဖွေဖြေဆိုနေပါသည်...")
+                    if (idx >= 0) chatLog.replace(idx, chatLog.length, "A: Error — ${t.message}")
+                    qaOutput.text = chatLog.toString()
+                } finally {
+                    sendBtn.isEnabled = true
+                    sendBtn.alpha = 1.0f
+                    qaScroll.post { qaScroll.fullScroll(View.FOCUS_DOWN) }
+                }
+            }
+        }
+
+        askRow.addView(sendBtn)
+        askRow.addView(copyAnsBtn)
+
+        container.addView(qaScroll)
+        container.addView(qInput)
+        container.addView(askRow)
+
+        AlertDialog.Builder(this)
+            .setTitle("Ask AI (${getSavedModel()})")
+            .setView(container)
+            .setNegativeButton("ပိတ်မည်", null)
+            .show()
+    }
+
+    // =========================================================================
+    // Tools Menu: Speaker Rename, Font Size, API Key & Model, Save History
     // =========================================================================
     private fun showToolsMenu() {
         val opts = arrayOf(
             "၁။ Speaker နာမည် ပြောင်းမည် (Rename)",
-            "၂။ Gemini API Key နှင့် Model ပြင်မည်",
-            "၃။ လက်ရှိစာသား History ထဲ သိမ်းမည်"
+            "၂။ စာလုံးအရွယ်အစား ပြောင်းမည် (Font Size)",
+            "၃။ Gemini API Key နှင့် Model ပြင်မည်",
+            "၄။ လက်ရှိစာသား History ထဲ သိမ်းမည်"
         )
         AlertDialog.Builder(this)
             .setTitle("Tools")
             .setItems(opts) { _, which ->
                 when (which) {
                     0 -> showSpeakerRenameDialog()
-                    1 -> showApiKeyDialog()
-                    2 -> saveCurrentToHistory()
+                    1 -> showFontSizeDialog()
+                    2 -> showApiKeyDialog()
+                    3 -> saveCurrentToHistory()
                 }
             }
             .show()
@@ -1440,7 +1839,7 @@ class MainActivity : AppCompatActivity() {
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 12)
+            setPadding(dp(20), dp(12), dp(20), dp(8))
         }
         val inputs = mutableMapOf<String, EditText>()
         for (spk in found) {
@@ -1463,6 +1862,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 rawTranscript = updated
+                TranscriptionState.rawTranscript = updated
                 if (!showingAiTab) resultEdit.setText(rawTranscript)
                 saveCurrentToHistory()
                 Toast.makeText(this, "Speaker နာမည် ပြောင်းပြီးပါပြီ", Toast.LENGTH_SHORT).show()
@@ -1472,8 +1872,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveCurrentToHistory() {
-        if (showingAiTab) aiResultText = resultEdit.text.toString()
-        else rawTranscript = resultEdit.text.toString()
+        if (showingAiTab) {
+            aiResultText = resultEdit.text.toString()
+            TranscriptionState.aiResultText = aiResultText
+        } else {
+            rawTranscript = resultEdit.text.toString()
+            TranscriptionState.rawTranscript = rawTranscript
+        }
         if (rawTranscript.isBlank() && aiResultText.isBlank()) {
             Toast.makeText(this, "သိမ်းရန် စာသား မရှိသေးပါ", Toast.LENGTH_SHORT).show()
             return
@@ -1505,7 +1910,7 @@ class MainActivity : AppCompatActivity() {
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 20, 32, 16)
+            setPadding(dp(16), dp(10), dp(16), dp(8))
         }
         val searchBox = EditText(this).apply { hint = "စာလုံးဖြင့် ရှာဖွေရန်..." }
         val listView = ListView(this)
@@ -1556,6 +1961,11 @@ class MainActivity : AppCompatActivity() {
             currentTitle = item.title
             rawTranscript = item.rawText
             aiResultText = item.aiText
+            TranscriptionState.currentRecordId = item.id
+            TranscriptionState.currentTitle = item.title
+            TranscriptionState.rawTranscript = item.rawText
+            TranscriptionState.aiResultText = item.aiText
+            TranscriptionState.currentAudioUri = item.audioUri
             showingAiTab = false
             resultEdit.setText(rawTranscript)
             updateTabStyles()
@@ -1563,7 +1973,7 @@ class MainActivity : AppCompatActivity() {
                 setupAudioPlayer(Uri.parse(item.audioUri))
             } else {
                 releasePlayer()
-                playerRow.visibility = View.GONE
+                playerCard.visibility = View.GONE
             }
             statusText.text = "History ဖွင့်ထားသည်: ${item.title}"
             dialog.dismiss()
@@ -1679,7 +2089,7 @@ class MainActivity : AppCompatActivity() {
     private fun showApiKeyDialog() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 12)
+            setPadding(dp(20), dp(12), dp(20), dp(8))
         }
         val keyInput = EditText(this).apply {
             hint = "Gemini API Key (AIza...)"
@@ -1688,7 +2098,7 @@ class MainActivity : AppCompatActivity() {
         }
         val modelLabel = TextView(this).apply {
             text = "Gemini Model Name:"
-            setPadding(0, 16, 0, 4)
+            setPadding(0, dp(10), 0, dp(4))
         }
         val modelInput = EditText(this).apply {
             hint = "gemini-3.5-flash-lite"
@@ -1739,7 +2149,7 @@ class MainActivity : AppCompatActivity() {
     private fun showAddCustomPromptDialog() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 12)
+            setPadding(dp(20), dp(12), dp(20), dp(8))
         }
         val nameEt = EditText(this).apply { hint = "ခေါင်းစဉ် (ဥပမာ - English ဘာသာပြန်)" }
         val promptEt = EditText(this).apply {
@@ -1769,10 +2179,11 @@ class MainActivity : AppCompatActivity() {
     private fun showAiMenu() {
         val currentRaw = if (!showingAiTab) resultEdit.text.toString().trim() else rawTranscript.trim()
         if (currentRaw.isEmpty()) {
-            Toast.makeText(this, "အရင်ဆုံး Recording ကို စာပြောင်းပေးပါ", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "အရင်ဆုံး Audio/Video ကို စာပြောင်းပေးပါ", Toast.LENGTH_SHORT).show()
             return
         }
         rawTranscript = currentRaw
+        TranscriptionState.rawTranscript = currentRaw
 
         val apiKey = getSavedApiKey()
         if (apiKey.isEmpty()) {
@@ -1814,7 +2225,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun runGeminiPrompt(apiKey: String, prompt: String) {
         aiBtn.isEnabled = false
-        pickBtn.isEnabled = false
+        askAiBtn.isEnabled = false
+        setPickEnabled(false)
         statusText.text = "AI (${getSavedModel()}) ဖြင့် လုပ်ဆောင်နေပါသည်..."
 
         scope.launch {
@@ -1823,6 +2235,7 @@ class MainActivity : AppCompatActivity() {
                     callGeminiApi(apiKey, getSavedModel(), prompt)
                 }
                 aiResultText = output
+                TranscriptionState.aiResultText = output
                 showingAiTab = true
                 resultEdit.setText(aiResultText)
                 updateTabStyles()
@@ -1832,7 +2245,8 @@ class MainActivity : AppCompatActivity() {
                 statusText.text = "AI Error: ${t.message}"
             } finally {
                 aiBtn.isEnabled = true
-                pickBtn.isEnabled = !TranscriptionState.isRunning
+                askAiBtn.isEnabled = true
+                setPickEnabled(!TranscriptionState.isRunning)
             }
         }
     }
