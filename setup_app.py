@@ -1,14 +1,21 @@
-import os
+import inspect
 import json
+import math
+import os
 import shutil
 import subprocess
+import sys
 
 def write_file(path, content):
-    if os.path.dirname(path): os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(content.strip() + "\n")
 
-# 1. Create Android Project Gradle & Manifest Files
+# ==============================================================================
+# 1. Android Project Files
+# ==============================================================================
 write_file("settings.gradle", """
 pluginManagement {
     repositories {
@@ -71,8 +78,8 @@ android {
     kotlinOptions {
         jvmTarget = '17'
     }
-    aaptOptions {
-        noCompress "ptl"
+    androidResources {
+        noCompress += "onnx"
     }
 }
 
@@ -81,7 +88,7 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
-    implementation 'org.pytorch:pytorch_android_lite:2.1.0'
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.19.2'
 }
 """)
 
@@ -108,10 +115,15 @@ write_file("app/src/main/AndroidManifest.xml", """
 </manifest>
 """)
 
-# 2. Create MainActivity.kt (Offline Audio Decoder + PyTorch Lite ASR)
+# ==============================================================================
+# 2. MainActivity.kt (Offline Audio Decoder + Chunked ONNX Runtime ASR)
+# ==============================================================================
 write_file("app/src/main/java/com/example/myanmarasr/MainActivity.kt", """
 package com.example.myanmarasr
 
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -126,26 +138,24 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.*
 import org.json.JSONObject
-import org.pytorch.IValue
-import org.pytorch.LiteModuleLoader
-import org.pytorch.Module
-import org.pytorch.Tensor
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 
 class MainActivity : AppCompatActivity() {
 
-    private var module: Module? = null
+    private var ortEnv: OrtEnvironment? = null
+    private var ortSession: OrtSession? = null
     private var idToToken: Map<Int, String> = emptyMap()
-    private var blankId: Int = 0
 
     private lateinit var statusText: TextView
     private lateinit var resultEdit: EditText
     private lateinit var pickBtn: Button
     private lateinit var copyBtn: Button
+    private lateinit var spaceCheck: CheckBox
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
@@ -166,13 +176,13 @@ class MainActivity : AppCompatActivity() {
         val title = TextView(this).apply {
             text = "Myanmar Recording to Text (Offline)"
             textSize = 20f
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, 16)
         }
 
         statusText = TextView(this).apply {
             text = "Model ကို ပြင်ဆင်နေပါသည်..."
             textSize = 14f
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, 16)
         }
 
         pickBtn = Button(this).apply {
@@ -183,6 +193,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        spaceCheck = CheckBox(this).apply {
+            text = "စာလုံးများကြား Space ခြားမည်"
+            isChecked = false
+            setPadding(0, 12, 0, 12)
+        }
+
         resultEdit = EditText(this).apply {
             hint = "ပြောင်းလဲပြီးသား မြန်မာစာ ဤနေရာတွင် ပေါ်လာပါမည်..."
             gravity = Gravity.TOP or Gravity.START
@@ -191,7 +207,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             ).apply {
-                setMargins(0, 24, 0, 24)
+                setMargins(0, 12, 0, 16)
             }
         }
 
@@ -207,6 +223,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
         root.addView(statusText)
         root.addView(pickBtn)
+        root.addView(spaceCheck)
         root.addView(resultEdit)
         root.addView(copyBtn)
         setContentView(root)
@@ -218,11 +235,14 @@ class MainActivity : AppCompatActivity() {
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    val modelPath = assetFilePath(this@MainActivity, "model.ptl")
-                    module = LiteModuleLoader.load(modelPath)
+                    val modelPath = assetFilePath(this@MainActivity, "model.onnx")
+                    ortEnv = OrtEnvironment.getEnvironment()
+                    val opts = OrtSession.SessionOptions()
+                    opts.setIntraOpNumThreads(4)
+                    ortSession = ortEnv!!.createSession(modelPath, opts)
                     loadVocab()
                 }
-                statusText.text = "အသင့်ဖြစ်ပါပြီ (Offline သုံးနိုင်ပါသည်)"
+                statusText.text = "အသင့်ဖြစ်ပါပြီ (အင်တာနက်မလိုဘဲ Offline သုံးနိုင်ပါသည်)"
                 pickBtn.isEnabled = true
             } catch (e: Exception) {
                 statusText.text = "Model ဖွင့်မရပါ: ${e.message}"
@@ -237,25 +257,48 @@ class MainActivity : AppCompatActivity() {
         val keys = json.keys()
         while (keys.hasNext()) {
             val token = keys.next()
-            val id = json.getInt(token)
-            map[id] = token
-            if (token == "<pad>" || token == "<blank>" || token == "[PAD]") {
-                blankId = id
-            }
+            map[json.getInt(token)] = token
         }
         idToToken = map
     }
 
     private fun processAudioUri(uri: Uri) {
         pickBtn.isEnabled = false
-        statusText.text = "အသံဖိုင်ကို မြန်မာစာ ပြောင်းနေပါသည်..."
+        resultEdit.setText("")
+        statusText.text = "အသံဖိုင်ကို ဖတ်နေပါသည်..."
+        val joinSep = if (spaceCheck.isChecked) " " else ""
+
         scope.launch {
             try {
-                val text = withContext(Dispatchers.IO) {
-                    val pcm16k = decodeAudioTo16kMono(uri)
-                    runInference(pcm16k)
+                val pcm16k = withContext(Dispatchers.IO) {
+                    decodeAudioTo16kMono(uri)
                 }
-                resultEdit.setText(text)
+                if (pcm16k.size < 8000) {
+                    statusText.text = "အသံဖိုင် အလွန်တိုနေပါသည် (0.5 စက္ကန့်အထက် ဖြစ်ရပါမည်)"
+                    return@launch
+                }
+
+                // 25-second chunks (400,000 samples) to prevent OOM on long recordings
+                val chunkSamples = 25 * 16000
+                val totalChunks = (pcm16k.size + chunkSamples - 1) / chunkSamples
+                val fullText = StringBuilder()
+
+                for (c in 0 until totalChunks) {
+                    statusText.text = "မြန်မာစာ ပြောင်းနေပါသည်... (${c + 1} / $totalChunks)"
+                    val start = c * chunkSamples
+                    val end = minOf(start + chunkSamples, pcm16k.size)
+                    val chunk = pcm16k.copyOfRange(start, end)
+                    if (chunk.size < 4000) continue
+
+                    val chunkText = withContext(Dispatchers.IO) {
+                        runInference(chunk, joinSep)
+                    }
+                    if (chunkText.isNotEmpty()) {
+                        if (fullText.isNotEmpty()) fullText.append(" ")
+                        fullText.append(chunkText)
+                        resultEdit.setText(fullText.toString())
+                    }
+                }
                 statusText.text = "ပြောင်းလဲပြီးပါပြီ"
             } catch (e: Exception) {
                 statusText.text = "အမှားဖြစ်ပေါ်ပါသည်: ${e.message}"
@@ -265,38 +308,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runInference(samples: FloatArray): String {
-        val mod = module ?: throw IllegalStateException("Model not loaded")
-        val inputTensor = Tensor.fromBlob(samples, longArrayOf(1L, samples.size.toLong()))
-        val outputTensor = mod.forward(IValue.from(inputTensor)).toTensor()
-        val shape = outputTensor.shape() // [1, timeSteps, vocabSize]
-        val logits = outputTensor.dataAsFloatArray
+    private fun runInference(samples: FloatArray, joinSep: String): String {
+        val env = ortEnv ?: throw IllegalStateException("ORT Env not ready")
+        val session = ortSession ?: throw IllegalStateException("Model not loaded")
 
-        val timeSteps = shape[1].toInt()
-        val vocabSize = shape[2].toInt()
+        val inputTensor = OnnxTensor.createTensor(
+            env,
+            FloatBuffer.wrap(samples),
+            longArrayOf(1L, samples.size.toLong())
+        )
+        val results = session.run(mapOf("wav" to inputTensor))
+        try {
+            val outArray = results[0].value as Array<LongArray>
+            val ids = outArray[0]
 
-        val sb = StringBuilder()
-        var prevId = -1
-
-        for (t in 0 until timeSteps) {
-            var maxIdx = 0
-            var maxVal = logits[t * vocabSize]
-            for (v in 1 until vocabSize) {
-                val score = logits[t * vocabSize + v]
-                if (score > maxVal) {
-                    maxVal = score
-                    maxIdx = v
+            val tokens = mutableListOf<String>()
+            var prev = -1L
+            for (id in ids) {
+                if (id != prev && id != 0L && id != 1L) {
+                    val tok = idToToken[id.toInt()]
+                    if (!tok.isNullOrEmpty()) {
+                        tokens.add(tok)
+                    }
                 }
+                prev = id
             }
-            if (maxIdx != blankId && maxIdx != prevId) {
-                val tok = idToToken[maxIdx] ?: ""
-                if (tok != "<s>" && tok != "</s>" && tok != "<unk>") {
-                    sb.append(tok.replace("|", " ").replace("▁", " "))
-                }
-            }
-            prevId = maxIdx
+            return tokens.joinToString(joinSep)
+        } finally {
+            results.close()
+            inputTensor.close()
         }
-        return sb.toString().trim()
     }
 
     private fun decodeAudioTo16kMono(uri: Uri): FloatArray {
@@ -399,7 +440,7 @@ class MainActivity : AppCompatActivity() {
         if (file.exists() && file.length() > 0) return file.absolutePath
         context.assets.open(assetName).use { input ->
             FileOutputStream(file).use { output ->
-                val buffer = ByteArray(4 * 1024)
+                val buffer = ByteArray(8 * 1024)
                 var read: Int
                 while (input.read(buffer).also { read = it } != -1) {
                     output.write(buffer, 0, read)
@@ -413,47 +454,168 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         scope.cancel()
+        ortSession?.close()
     }
 }
 """)
 
-# 3. Download and Export freococo/myanmar_asr to PyTorch Mobile (.ptl) + vocab.json
+# ==============================================================================
+# 3. Export freococo/myanmar_asr to Pure ONNX (Mel + CMVN + Conformer + Argmax)
+# ==============================================================================
 def prepare_model():
-    os.makedirs("app/src/main/assets", exist_ok=True)
-    subprocess.run(["git", "clone", "https://huggingface.co/freococo/myanmar_asr", "hf_model"], check=True)
-    print("Files in hf_model:", os.listdir("hf_model"))
-
+    import numpy as np
+    import onnxruntime as ort
     import torch
-    from torch.utils.mobile_optimizer import optimize_for_mobile
+    import torch.nn as nn
+    import torch.nn.functional as F
+    import torchaudio
 
-    if os.path.exists("hf_model/config.json"):
-        from transformers import AutoModelForCTC, AutoProcessor
-        model = AutoModelForCTC.from_pretrained("hf_model")
-        model.eval()
+    os.makedirs("app/src/main/assets", exist_ok=True)
+    if not os.path.exists("hf_model"):
+        subprocess.run(["git", "clone", "https://huggingface.co/freococo/myanmar_asr", "hf_model"], check=True)
 
-        class Wrapper(torch.nn.Module):
-            def __init__(self, m):
-                super().__init__()
-                self.m = m
-            def forward(self, wav):
-                return self.m(wav).logits
+    sys.path.insert(0, os.path.abspath("hf_model"))
+    from model import load_model
 
-        wrapper = Wrapper(model)
-        dummy = torch.randn(1, 16000)
-        traced = torch.jit.trace(wrapper, dummy)
-        opt = optimize_for_mobile(traced)
-        opt._save_for_lite_interpreter("app/src/main/assets/model.ptl")
+    with open("hf_model/vocab.json", encoding="utf-8") as f:
+        vocab = json.load(f)
+    with open("hf_model/cmvn.json", encoding="utf-8") as f:
+        cmvn = json.load(f)
 
-        proc = AutoProcessor.from_pretrained("hf_model")
-        vocab = proc.tokenizer.get_vocab()
-        with open("app/src/main/assets/vocab.json", "w", encoding="utf-8") as f:
-            json.dump(vocab, f, ensure_ascii=False)
-    else:
-        # Custom repo structure: inspect transcribe.py
-        with open("hf_model/transcribe.py", "r", encoding="utf-8") as f:
-            print("=== transcribe.py ===")
-            print(f.read())
-        raise RuntimeError("Custom model structure detected; check logs for transcribe.py")
+    shutil.copy("hf_model/vocab.json", "app/src/main/assets/vocab.json")
+
+    orig = load_model("hf_model/model.safetensors", vocab_size=len(vocab), device="cpu")
+    orig.eval()
+
+    # Pure-ONNX MelSpectrogram (Conv1d DFT + torchaudio Mel filterbank + CMVN)
+    mel_ref = torchaudio.transforms.MelSpectrogram(
+        sample_rate=16000, n_fft=400, win_length=400, hop_length=160, n_mels=80
+    )
+    mel_fb = mel_ref.mel_scale.fb.clone().float()  # (201, 80)
+
+    n_fft = 400
+    n_freqs = n_fft // 2 + 1
+    window = torch.hann_window(n_fft, periodic=True).float()
+    k = torch.arange(n_freqs, dtype=torch.float32).unsqueeze(1)
+    n = torch.arange(n_fft, dtype=torch.float32).unsqueeze(0)
+    angles = 2.0 * math.pi * k * n / n_fft
+    cos_w = (torch.cos(angles) * window.unsqueeze(0)).unsqueeze(1)   # (201, 1, 400)
+    sin_w = (-torch.sin(angles) * window.unsqueeze(0)).unsqueeze(1)  # (201, 1, 400)
+
+    class OnnxRoPE(nn.Module):
+        def __init__(self, inv_freq, max_len=2048):
+            super().__init__()
+            t = torch.arange(max_len, dtype=torch.float32)
+            freqs = torch.outer(t, inv_freq.float())
+            emb = torch.cat([freqs, freqs], dim=-1)
+            self.register_buffer("cos_c", emb.cos()[None, None, :, :])
+            self.register_buffer("sin_c", emb.sin()[None, None, :, :])
+
+        def forward(self, q, k):
+            T = q.shape[2]
+            cos = self.cos_c[:, :, :T, :]
+            sin = self.sin_c[:, :, :T, :]
+            q1, q2 = q.chunk(2, dim=-1)
+            k1, k2 = k.chunk(2, dim=-1)
+            q_rot = torch.cat([-q2, q1], dim=-1)
+            k_rot = torch.cat([-k2, k1], dim=-1)
+            return q * cos + q_rot * sin, k * cos + k_rot * sin
+
+    class OnnxAttention(nn.Module):
+        def __init__(self, src_attn):
+            super().__init__()
+            self.n_heads = src_attn.n_heads
+            self.head_dim = src_attn.head_dim
+            self.scale = 1.0 / math.sqrt(self.head_dim)
+            self.qkv = src_attn.qkv
+            self.out = src_attn.out
+            self.rope = OnnxRoPE(src_attn.rope.inv_freq)
+
+        def forward(self, x):
+            B, T, D = x.shape
+            qkv = self.qkv(x).reshape(B, T, 3, self.n_heads, self.head_dim)
+            q, k, v = qkv.unbind(dim=2)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            q, k = self.rope(q, k)
+            attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            attn = F.softmax(attn, dim=-1)
+            out = torch.matmul(attn, v).transpose(1, 2).reshape(B, T, D)
+            return self.out(out)
+
+    class OnnxConformerBlock(nn.Module):
+        def __init__(self, src_blk):
+            super().__init__()
+            self.ff1 = src_blk.ff1
+            self.ff2 = src_blk.ff2
+            self.norm_ff1 = src_blk.norm_ff1
+            self.norm_ff2 = src_blk.norm_ff2
+            self.norm_attn = src_blk.norm_attn
+            self.norm_conv = src_blk.norm_conv
+            self.norm_out = src_blk.norm_out
+            self.attn = OnnxAttention(src_blk.attn)
+            self.conv = src_blk.conv
+
+        def forward(self, x):
+            x = x + 0.5 * self.ff1(self.norm_ff1(x))
+            x = x + self.attn(self.norm_attn(x))
+            x = x + self.conv(self.norm_conv(x))
+            x = x + 0.5 * self.ff2(self.norm_ff2(x))
+            return self.norm_out(x)
+
+    class ExportableMyanmarASR(nn.Module):
+        def __init__(self, src_model):
+            super().__init__()
+            self.register_buffer("cos_w", cos_w)
+            self.register_buffer("sin_w", sin_w)
+            self.register_buffer("mel_fb", mel_fb)
+            self.register_buffer("cmvn_mean", torch.tensor(cmvn["mean"], dtype=torch.float32))
+            self.register_buffer("cmvn_std", torch.tensor(cmvn["std"], dtype=torch.float32))
+            self.frontend = src_model.frontend
+            self.blocks = nn.ModuleList([OnnxConformerBlock(b) for b in src_model.blocks])
+            self.enc_norm = src_model.enc_norm
+            self.ctc_fc = src_model.ctc_fc
+
+        def forward(self, wav):
+            # wav: (1, num_samples)
+            w = F.pad(wav.unsqueeze(1), (200, 200), mode="reflect")
+            real = F.conv1d(w, self.cos_w, stride=160)
+            imag = F.conv1d(w, self.sin_w, stride=160)
+            spec = real * real + imag * imag                  # (1, 201, T)
+            mel = torch.matmul(spec.transpose(1, 2), self.mel_fb)  # (1, T, 80)
+            mel = torch.log(torch.clamp(mel, min=1e-5))
+            mel = (mel - self.cmvn_mean) / (self.cmvn_std + 1e-9)
+
+            x = self.frontend(mel)
+            for blk in self.blocks:
+                x = blk(x)
+            x = self.enc_norm(x)
+            logits = self.ctc_fc(x)                           # (1, T', V)
+            return torch.argmax(logits, dim=-1)               # (1, T') int64
+
+    export_model = ExportableMyanmarASR(orig).eval()
+
+    dummy = torch.randn(1, 32000, dtype=torch.float32)
+    onnx_path = "app/src/main/assets/model.onnx"
+    export_kwargs = dict(
+        input_names=["wav"],
+        output_names=["token_ids"],
+        dynamic_axes={"wav": {1: "audio_len"}, "token_ids": {1: "out_len"}},
+        opset_version=14,
+    )
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(export_model, dummy, onnx_path, **export_kwargs)
+    print(f"Exported ONNX model: {os.path.getsize(onnx_path) / (1024*1024):.2f} MB")
+
+    # Quick dynamic-shape verification with ONNX Runtime
+    sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+    for length in [16000, 48000]:
+        test_in = np.random.randn(1, length).astype(np.float32)
+        out = sess.run(None, {"wav": test_in})[0]
+        print(f"ORT check len={length} -> out shape={out.shape}")
 
 if __name__ == "__main__":
     prepare_model()
