@@ -62,8 +62,8 @@ android {
         applicationId "com.example.myanmarasr"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.1"
     }
 
     buildTypes {
@@ -100,6 +100,7 @@ write_file("app/src/main/AndroidManifest.xml", """
 
     <application
         android:allowBackup="true"
+        android:largeHeap="true"
         android:label="Myanmar ASR"
         android:supportsRtl="true"
         android:theme="@style/Theme.MaterialComponents.Light.DarkActionBar">
@@ -116,7 +117,7 @@ write_file("app/src/main/AndroidManifest.xml", """
 """)
 
 # ==============================================================================
-# 2. MainActivity.kt (Offline Audio Decoder + Chunked ONNX Runtime ASR)
+# 2. MainActivity.kt (Low-Memory Streaming Decoder + ONNX Runtime ASR)
 # ==============================================================================
 write_file("app/src/main/java/com/example/myanmarasr/MainActivity.kt", """
 package com.example.myanmarasr
@@ -138,7 +139,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.*
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -244,8 +244,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 statusText.text = "အသင့်ဖြစ်ပါပြီ (အင်တာနက်မလိုဘဲ Offline သုံးနိုင်ပါသည်)"
                 pickBtn.isEnabled = true
-            } catch (e: Exception) {
-                statusText.text = "Model ဖွင့်မရပါ: ${e.message}"
+            } catch (t: Throwable) {
+                statusText.text = "Model ဖွင့်မရပါ: ${t.message}"
             }
         }
     }
@@ -265,52 +265,167 @@ class MainActivity : AppCompatActivity() {
     private fun processAudioUri(uri: Uri) {
         pickBtn.isEnabled = false
         resultEdit.setText("")
-        statusText.text = "အသံဖိုင်ကို ဖတ်နေပါသည်..."
+        statusText.text = "အသံဖိုင်ကို စတင်ဖတ်နေပါသည်..."
         val joinSep = if (spaceCheck.isChecked) " " else ""
 
         scope.launch {
             try {
-                val pcm16k = withContext(Dispatchers.IO) {
-                    decodeAudioTo16kMono(uri)
-                }
-                if (pcm16k.size < 8000) {
-                    statusText.text = "အသံဖိုင် အလွန်တိုနေပါသည် (0.5 စက္ကန့်အထက် ဖြစ်ရပါမည်)"
-                    return@launch
-                }
-
-                // 25-second chunks (400,000 samples) to prevent OOM on long recordings
-                val chunkSamples = 25 * 16000
-                val totalChunks = (pcm16k.size + chunkSamples - 1) / chunkSamples
                 val fullText = StringBuilder()
-
-                for (c in 0 until totalChunks) {
-                    statusText.text = "မြန်မာစာ ပြောင်းနေပါသည်... (${c + 1} / $totalChunks)"
-                    val start = c * chunkSamples
-                    val end = minOf(start + chunkSamples, pcm16k.size)
-                    val chunk = pcm16k.copyOfRange(start, end)
-                    if (chunk.size < 4000) continue
-
-                    val chunkText = withContext(Dispatchers.IO) {
-                        runInference(chunk, joinSep)
-                    }
-                    if (chunkText.isNotEmpty()) {
-                        if (fullText.isNotEmpty()) fullText.append(" ")
-                        fullText.append(chunkText)
-                        resultEdit.setText(fullText.toString())
+                val totalChunks = withContext(Dispatchers.IO) {
+                    streamDecodeAndTranscribe(uri, joinSep) { chunkIdx, chunkText ->
+                        if (chunkText.isNotEmpty()) {
+                            if (fullText.isNotEmpty()) fullText.append(" ")
+                            fullText.append(chunkText)
+                        }
+                        runOnUiThread {
+                            resultEdit.setText(fullText.toString())
+                            statusText.text = "မြန်မာစာ ပြောင်းနေပါသည်... (အပိုင်း $chunkIdx ပြီးပါပြီ)"
+                        }
                     }
                 }
-                statusText.text = "ပြောင်းလဲပြီးပါပြီ"
-            } catch (e: Exception) {
-                statusText.text = "အမှားဖြစ်ပေါ်ပါသည်: ${e.message}"
+                if (totalChunks == 0) {
+                    statusText.text = "အသံဖိုင် အလွန်တိုနေပါသည် သို့မဟုတ် အသံမပါဝင်ပါ"
+                } else {
+                    statusText.text = "ပြောင်းလဲပြီးပါပြီ (စုစုပေါင်း အပိုင်း $totalChunks ခု)"
+                }
+            } catch (t: Throwable) {
+                statusText.text = "အမှားဖြစ်ပေါ်ပါသည်: ${t.javaClass.simpleName}: ${t.message}"
             } finally {
                 pickBtn.isEnabled = true
             }
         }
     }
 
-    private fun runInference(samples: FloatArray, joinSep: String): String {
+    private fun streamDecodeAndTranscribe(
+        uri: Uri,
+        joinSep: String,
+        onChunkDone: (Int, String) -> Unit
+    ): Int {
+        val extractor = MediaExtractor()
+        extractor.setDataSource(this, uri, null)
+
+        var audioTrackIndex = -1
+        var format: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val f = extractor.getTrackFormat(i)
+            val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
+            if (mime.startsWith("audio/")) {
+                audioTrackIndex = i
+                format = f
+                break
+            }
+        }
+        if (audioTrackIndex == -1 || format == null) {
+            extractor.release()
+            throw IllegalArgumentException("Audio track မတွေ့ပါ")
+        }
+
+        extractor.selectTrack(audioTrackIndex)
+        val mime = format.getString(MediaFormat.KEY_MIME)!!
+        var srcSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+        val codec = MediaCodec.createDecoderByType(mime)
+        codec.configure(format, null, null, 0)
+        codec.start()
+
+        // 20-second rolling buffer at 16kHz (~1.28 MB RAM only)
+        val chunkBuf = FloatArray(20 * 16000)
+        var chunkPos = 0
+        var chunkCount = 0
+        var phase = 0.0
+
+        val info = MediaCodec.BufferInfo()
+        var isEOS = false
+        var emptyEosLoops = 0
+
+        try {
+            while (true) {
+                if (!isEOS) {
+                    val inIdx = codec.dequeueInputBuffer(10000)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)!!
+                        val sampleSize = extractor.readSampleData(inBuf, 0)
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            isEOS = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 10000)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val newFmt = codec.outputFormat
+                    if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        srcSampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    }
+                    if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        channels = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    }
+                } else if (outIdx >= 0) {
+                    emptyEosLoops = 0
+                    if (info.size > 0) {
+                        val outBuf = codec.getOutputBuffer(outIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val rawBytes = ByteArray(info.size)
+                        outBuf.get(rawBytes)
+
+                        val shortBuf = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                        val frameCount = shortBuf.limit() / maxOf(channels, 1)
+
+                        if (frameCount > 0) {
+                            val step = srcSampleRate.toDouble() / 16000.0
+                            var pos = phase
+                            while (pos < frameCount) {
+                                val idx = pos.toInt()
+                                var sum = 0f
+                                val base = idx * channels
+                                for (c in 0 until channels) {
+                                    sum += shortBuf.get(base + c) / 32768.0f
+                                }
+                                chunkBuf[chunkPos++] = sum / channels
+                                if (chunkPos == chunkBuf.size) {
+                                    chunkCount++
+                                    val text = runInference(chunkBuf, chunkPos, joinSep)
+                                    onChunkDone(chunkCount, text)
+                                    chunkPos = 0
+                                }
+                                pos += step
+                            }
+                            phase = pos - frameCount
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        break
+                    }
+                } else if (isEOS) {
+                    emptyEosLoops++
+                    if (emptyEosLoops > 300) break
+                }
+            }
+
+            if (chunkPos >= 4000) {
+                chunkCount++
+                val text = runInference(chunkBuf, chunkPos, joinSep)
+                onChunkDone(chunkCount, text)
+            }
+        } finally {
+            try { codec.stop() } catch (_: Throwable) {}
+            try { codec.release() } catch (_: Throwable) {}
+            try { extractor.release() } catch (_: Throwable) {}
+        }
+        return chunkCount
+    }
+
+    private fun runInference(buf: FloatArray, length: Int, joinSep: String): String {
         val env = ortEnv ?: throw IllegalStateException("ORT Env not ready")
         val session = ortSession ?: throw IllegalStateException("Model not loaded")
+        val samples = if (length == buf.size) buf else buf.copyOf(length)
 
         val inputTensor = OnnxTensor.createTensor(
             env,
@@ -338,101 +453,6 @@ class MainActivity : AppCompatActivity() {
             results.close()
             inputTensor.close()
         }
-    }
-
-    private fun decodeAudioTo16kMono(uri: Uri): FloatArray {
-        val extractor = MediaExtractor()
-        extractor.setDataSource(this, uri, null)
-
-        var audioTrackIndex = -1
-        var format: MediaFormat? = null
-        for (i in 0 until extractor.trackCount) {
-            val f = extractor.getTrackFormat(i)
-            val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
-            if (mime.startsWith("audio/")) {
-                audioTrackIndex = i
-                format = f
-                break
-            }
-        }
-        if (audioTrackIndex == -1 || format == null) {
-            throw IllegalArgumentException("Audio track မတွေ့ပါ")
-        }
-
-        extractor.selectTrack(audioTrackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        val srcSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
-
-        val pcmOut = ByteArrayOutputStream()
-        val info = MediaCodec.BufferInfo()
-        var isEOS = false
-
-        while (true) {
-            if (!isEOS) {
-                val inIdx = codec.dequeueInputBuffer(10000)
-                if (inIdx >= 0) {
-                    val inBuf = codec.getInputBuffer(inIdx)!!
-                    val sampleSize = extractor.readSampleData(inBuf, 0)
-                    if (sampleSize < 0) {
-                        codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        isEOS = true
-                    } else {
-                        codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                        extractor.advance()
-                    }
-                }
-            }
-
-            val outIdx = codec.dequeueOutputBuffer(info, 10000)
-            if (outIdx >= 0) {
-                val outBuf = codec.getOutputBuffer(outIdx)!!
-                val chunk = ByteArray(info.size)
-                outBuf.get(chunk)
-                outBuf.clear()
-                pcmOut.write(chunk)
-                codec.releaseOutputBuffer(outIdx, false)
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    break
-                }
-            }
-        }
-
-        codec.stop()
-        codec.release()
-        extractor.release()
-
-        val rawBytes = pcmOut.toByteArray()
-        val shortBuf = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-        val totalShorts = shortBuf.limit()
-        val frameCount = totalShorts / channels
-
-        val mono = FloatArray(frameCount)
-        for (i in 0 until frameCount) {
-            var sum = 0f
-            for (c in 0 until channels) {
-                sum += shortBuf.get(i * channels + c) / 32768.0f
-            }
-            mono[i] = sum / channels
-        }
-
-        if (srcSampleRate == 16000) return mono
-
-        val targetLen = (mono.size.toLong() * 16000L / srcSampleRate).toInt()
-        val resampled = FloatArray(targetLen)
-        val ratio = srcSampleRate.toDouble() / 16000.0
-        for (i in 0 until targetLen) {
-            val srcPos = i * ratio
-            val idx0 = srcPos.toInt()
-            val idx1 = minOf(idx0 + 1, mono.size - 1)
-            val frac = (srcPos - idx0).toFloat()
-            resampled[i] = mono[idx0] * (1f - frac) + mono[idx1] * frac
-        }
-        return resampled
     }
 
     private fun assetFilePath(context: Context, assetName: String): String {
@@ -487,11 +507,10 @@ def prepare_model():
     orig = load_model("hf_model/model.safetensors", vocab_size=len(vocab), device="cpu")
     orig.eval()
 
-    # Pure-ONNX MelSpectrogram (Conv1d DFT + torchaudio Mel filterbank + CMVN)
     mel_ref = torchaudio.transforms.MelSpectrogram(
         sample_rate=16000, n_fft=400, win_length=400, hop_length=160, n_mels=80
     )
-    mel_fb = mel_ref.mel_scale.fb.clone().float()  # (201, 80)
+    mel_fb = mel_ref.mel_scale.fb.clone().float()
 
     n_fft = 400
     n_freqs = n_fft // 2 + 1
@@ -499,8 +518,8 @@ def prepare_model():
     k = torch.arange(n_freqs, dtype=torch.float32).unsqueeze(1)
     n = torch.arange(n_fft, dtype=torch.float32).unsqueeze(0)
     angles = 2.0 * math.pi * k * n / n_fft
-    cos_w = (torch.cos(angles) * window.unsqueeze(0)).unsqueeze(1)   # (201, 1, 400)
-    sin_w = (-torch.sin(angles) * window.unsqueeze(0)).unsqueeze(1)  # (201, 1, 400)
+    cos_w = (torch.cos(angles) * window.unsqueeze(0)).unsqueeze(1)
+    sin_w = (-torch.sin(angles) * window.unsqueeze(0)).unsqueeze(1)
 
     class OnnxRoPE(nn.Module):
         def __init__(self, inv_freq, max_len=2048):
@@ -578,12 +597,11 @@ def prepare_model():
             self.ctc_fc = src_model.ctc_fc
 
         def forward(self, wav):
-            # wav: (1, num_samples)
             w = F.pad(wav.unsqueeze(1), (200, 200), mode="reflect")
             real = F.conv1d(w, self.cos_w, stride=160)
             imag = F.conv1d(w, self.sin_w, stride=160)
-            spec = real * real + imag * imag                  # (1, 201, T)
-            mel = torch.matmul(spec.transpose(1, 2), self.mel_fb)  # (1, T, 80)
+            spec = real * real + imag * imag
+            mel = torch.matmul(spec.transpose(1, 2), self.mel_fb)
             mel = torch.log(torch.clamp(mel, min=1e-5))
             mel = (mel - self.cmvn_mean) / (self.cmvn_std + 1e-9)
 
@@ -591,8 +609,8 @@ def prepare_model():
             for blk in self.blocks:
                 x = blk(x)
             x = self.enc_norm(x)
-            logits = self.ctc_fc(x)                           # (1, T', V)
-            return torch.argmax(logits, dim=-1)               # (1, T') int64
+            logits = self.ctc_fc(x)
+            return torch.argmax(logits, dim=-1)
 
     export_model = ExportableMyanmarASR(orig).eval()
 
@@ -610,7 +628,6 @@ def prepare_model():
     torch.onnx.export(export_model, dummy, onnx_path, **export_kwargs)
     print(f"Exported ONNX model: {os.path.getsize(onnx_path) / (1024*1024):.2f} MB")
 
-    # Quick dynamic-shape verification with ONNX Runtime
     sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
     for length in [16000, 48000]:
         test_in = np.random.randn(1, length).astype(np.float32)
