@@ -125,7 +125,7 @@ write_file("app/src/main/AndroidManifest.xml", """
 """)
 
 # ==============================================================================
-# 2. SpeakerTracker.kt (Fixed Mean-Centered Spectral + Semitone Pitch Clustering)
+# 2. SpeakerTracker.kt (Mean-Centered Spectral + Semitone Pitch Clustering)
 # ==============================================================================
 write_file("app/src/main/java/com/example/myanmarasr/SpeakerTracker.kt", r"""
 package com.example.myanmarasr
@@ -249,7 +249,6 @@ class SpeakerTracker {
 
         if (frameCount == 0) return null
 
-        // Mean-center band log-energies to remove volume/gain bias
         var meanBand = 0f
         for (b in bands.indices) {
             bands[b] /= frameCount
@@ -622,16 +621,16 @@ class TranscriptionService : Service() {
         codec.start()
 
         val speakerTracker = SpeakerTracker()
-        val maxSegSamples = 15 * 16000 // 15s max chunk for better speaker separation
+        val maxSegSamples = 15 * 16000
         val segBuf = FloatArray(maxSegSamples)
         var segPos = 0
         var segStartSec = 0.0
         var segCount = 0
 
-        val frameSize = 800 // 50ms
+        val frameSize = 800
         val frameBuf = FloatArray(frameSize)
         var framePos = 0
-        val preRollSize = 3200 // 200ms
+        val preRollSize = 3200
         val preRoll = FloatArray(preRollSize)
         var preRollPos = 0
         var preRollFilled = false
@@ -685,7 +684,6 @@ class TranscriptionService : Service() {
             for (v in f) sumSq += v * v
             val rms = sqrt(sumSq / f.size)
 
-            // Adaptive noise floor tracking
             noiseFloor = if (rms < noiseFloor) {
                 0.90f * noiseFloor + 0.10f * rms
             } else {
@@ -730,7 +728,7 @@ class TranscriptionService : Service() {
                     } else {
                         silenceFrames++
                     }
-                    if (silenceFrames >= 12 || segPos >= maxSegSamples) { // 0.6s pause or 15s max
+                    if (silenceFrames >= 12 || segPos >= maxSegSamples) {
                         flushSegment()
                     }
                 }
@@ -924,10 +922,9 @@ class TranscriptionService : Service() {
 """)
 
 # ==============================================================================
-# 5. MainActivity.kt (Full v3.0 UI: Progress, Cancel, Player, History, Export,
-#    Speaker Rename, Custom AI Prompts, gemini-3.5-flash-lite)
+# 5. MainActivity.kt (Full v3.0 UI)
 # ==============================================================================
-write_file("app/src/main/java/com/example/myanmarasr/MainActivity.kt", r"""
+write_file("app/src/main/java/com/example/myanmarasr/MainActivity.kt", r'''
 package com.example.myanmarasr
 
 import android.Manifest
@@ -1042,7 +1039,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 6)
         }
 
-        // Progress + Cancel Row
         val progRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1069,7 +1065,6 @@ class MainActivity : AppCompatActivity() {
         progRow.addView(progressBar)
         progRow.addView(cancelBtn)
 
-        // Row 1: Primary buttons
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         pickBtn = Button(this).apply {
@@ -1106,7 +1101,6 @@ class MainActivity : AppCompatActivity() {
         btnRow.addView(historyBtn)
         btnRow.addView(moreBtn)
 
-        // Row 2: Checkboxes
         val optRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 4, 0, 4)
@@ -1134,7 +1128,6 @@ class MainActivity : AppCompatActivity() {
         optRow.addView(speakerCheck)
         optRow.addView(spaceCheck)
 
-        // Row 3: Mini Audio Player + Timestamp Jump
         playerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1163,7 +1156,6 @@ class MainActivity : AppCompatActivity() {
         playerRow.addView(jumpBtn)
         playerRow.addView(playerTimeText)
 
-        // Row 4: View Switcher
         val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         rawTabBtn = Button(this).apply {
@@ -1195,7 +1187,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Bottom Row: Copy + Export/Share
         val bottomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         copyBtn = Button(this).apply {
@@ -1278,7 +1269,6 @@ class MainActivity : AppCompatActivity() {
                 setupAudioPlayer(Uri.parse(TranscriptionState.currentAudioUri))
             }
         }
-        // Sync if service is already running when Activity reopens
         if (TranscriptionState.isRunning || TranscriptionState.rawTranscript.isNotEmpty()) {
             TranscriptionState.onUpdate?.invoke(!TranscriptionState.isRunning)
         }
@@ -1386,7 +1376,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTimestampJumpDialog() {
         val text = if (!showingAiTab) resultEdit.text.toString() else rawTranscript
-        val regex = Regex("""\[(\d{2}):(\d{2})\]\s*(.*)""")
+        val regex = Regex("\\[(\\d{2}):(\\d{2})\\]\\s*(.*)")
         val matches = regex.findAll(text).toList()
         if (matches.isEmpty()) {
             Toast.makeText(this, "Timestamp မတွေ့ပါ", Toast.LENGTH_SHORT).show()
@@ -1442,7 +1432,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSpeakerRenameDialog() {
         if (!showingAiTab) rawTranscript = resultEdit.text.toString()
-        val found = Regex("""Speaker \d+""").findAll(rawTranscript).map { it.value }.distinct().toList()
+        val found = Regex("Speaker \\d+").findAll(rawTranscript).map { it.value }.distinct().toList()
         if (found.isEmpty()) {
             Toast.makeText(this, "Speaker 1, 2 စာသား မတွေ့ပါ", Toast.LENGTH_SHORT).show()
             return
@@ -1638,7 +1628,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildSrtContent(text: String): String {
-        val regex = Regex("""\[(\d{2}):(\d{2})\]\s*(.*)""")
+        val regex = Regex("\\[(\\d{2}):(\\d{2})\\]\\s*(.*)")
         val lines = text.lines().mapNotNull { line ->
             val m = regex.find(line.trim())
             if (m != null) {
@@ -1896,7 +1886,7 @@ class MainActivity : AppCompatActivity() {
         scope.cancel()
     }
 }
-""")
+''')
 
 # ==============================================================================
 # 6. Export freococo/myanmar_asr to Pure ONNX (Mel + CMVN + Conformer + Argmax)
