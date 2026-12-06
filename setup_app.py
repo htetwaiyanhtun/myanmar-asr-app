@@ -251,7 +251,7 @@ class SpeakerTracker {
 
         var meanBand = 0f
         for (b in bands.indices) {
-            bands[b] /= frameCount
+            bands[b] = bands[b] / frameCount.toFloat()
             meanBand += bands[b]
         }
         meanBand /= bands.size
